@@ -184,13 +184,17 @@ class AuctionRoom:
         self.highest_bidder_name = None
         self.bid_history = []
         self.not_interested_teams = set()
+        self.not_interested_reasons = {}
         self.unsold_list = []
         self.transactions = []
         self.last_transaction = None
         
-        # Bidding remains open until the host closes the player.
+        # Bidding remains open until the host closes the player or all competing active teams pass.
         self.timer_remaining = 0
         self.timer_task = None
+        self._transition_task = None
+        self._auction_generation = 0
+        self._disconnect_tasks = {}
         self.is_paused = False
         self.pause_remaining = 0
         self.in_unsold_round = False
@@ -198,9 +202,86 @@ class AuctionRoom:
         # Playing XIs: team_id -> { playerIds, impactPlayerId }
         self.playing_xis = {}
 
+    def get_connected_user_ids(self):
+        return {
+            getattr(client, "user_id", None)
+            for client in self.clients
+            if getattr(client, "user_id", None)
+        }
+
+    def get_bidding_team_ids(self):
+        connected_user_ids = self.get_connected_user_ids()
+        return [
+            tid
+            for tid, t in self.teams.items()
+            if t["controlledBy"] in self.participants
+            and t["controlledBy"] in connected_user_ids
+        ]
+
+    def get_active_team_ids(self):
+        if self.status == "WAITING":
+            return list(self.teams.keys())
+        return [
+            tid
+            for tid, t in self.teams.items()
+            if t["controlledBy"] is not None or len(t["squad"]) > 0
+        ]
+
+    def _cancel_transition_task(self):
+        self._auction_generation += 1
+        current = asyncio.current_task()
+        if self._transition_task and self._transition_task is not current and not self._transition_task.done():
+            self._transition_task.cancel()
+        self._transition_task = None
+
+    def _cancel_disconnect_task(self, user_id: str):
+        task = self._disconnect_tasks.pop(user_id, None)
+        if task and not task.done():
+            task.cancel()
+
+    def _schedule_disconnect_resolution(self, user_id: str):
+        self._cancel_disconnect_task(user_id)
+
+        async def _delayed_check():
+            try:
+                await asyncio.sleep(4.0)
+                if self.code not in ROOMS:
+                    return
+                if user_id in self.get_connected_user_ids():
+                    return
+                await self.evaluate_bidding_resolution()
+            except asyncio.CancelledError:
+                pass
+            finally:
+                self._disconnect_tasks.pop(user_id, None)
+
+        self._disconnect_tasks[user_id] = asyncio.create_task(_delayed_check())
+
     def get_public_state(self, for_user_id=None):
         participant = self.participants.get(for_user_id, {}) if for_user_id else {}
         my_team_id = participant.get("teamId")
+        bidding_team_ids = self.get_bidding_team_ids()
+        active_team_ids = self.get_active_team_ids()
+        waiting_for_teams = []
+        if self.status in ("AUCTION_ACTIVE", "BIDDING") and self.current_player:
+            waiting_for_teams = [
+                tid
+                for tid in bidding_team_ids
+                if tid != self.highest_bidder and tid not in self.not_interested_teams
+            ]
+        lightweight_transactions = [
+            {
+                "id": tx["id"],
+                "roomCode": tx["roomCode"],
+                "playerId": tx["playerId"],
+                "playerName": tx["playerName"],
+                "teamId": tx["teamId"],
+                "teamName": tx["teamName"],
+                "finalBid": tx["finalBid"],
+                "timestamp": tx["timestamp"],
+            }
+            for tx in self.transactions
+        ]
         return {
             "room": {
                 "code": self.code,
@@ -214,6 +295,8 @@ class AuctionRoom:
             },
             "participants": list(self.participants.values()),
             "teams": self.teams,
+            "activeTeamIds": active_team_ids,
+            "biddingTeamIds": bidding_team_ids,
             "currentPlayer": self.current_player,
             "currentBid": self.current_bid,
             "nextValidBid": get_next_valid_bid(self.current_bid, self.current_player["reservePrice"]) if self.current_player else 0.0,
@@ -221,6 +304,8 @@ class AuctionRoom:
             "highestBidderName": self.highest_bidder_name,
             "bidHistory": self.bid_history[-10:],
             "notInterestedTeams": sorted(self.not_interested_teams),
+            "notInterestedReasons": dict(self.not_interested_reasons),
+            "waitingForTeams": waiting_for_teams,
             "myTeamNotInterested": bool(my_team_id and my_team_id in self.not_interested_teams),
             "timerRemaining": self.timer_remaining,
             "queueIndex": self.queue_index,
@@ -228,33 +313,52 @@ class AuctionRoom:
             "queueOrder": [p["id"] for p in self.queue],
             "upcomingQueue": self.queue[self.queue_index + 1 : self.queue_index + 6],
             "unsoldCount": len(self.unsold_list),
-            "transactions": self.transactions[-15:],
+            "unsoldPlayerIds": [p["id"] for p in self.unsold_list],
+            "transactions": lightweight_transactions,
             "lastTransaction": self.last_transaction,
             "playingXIs": self.playing_xis
         }
+
+    async def _safe_send(self, ws, payload: str, timeout: float = 2.0):
+        try:
+            await asyncio.wait_for(ws.send(payload), timeout=timeout)
+            return None
+        except Exception:
+            return ws
+
+    def _cleanup_stale_clients(self, stale: set):
+        if not stale:
+            return
+        self.clients -= stale
+        connected_uids = self.get_connected_user_ids()
+        for ws in stale:
+            uid = getattr(ws, "user_id", None)
+            if uid and uid not in connected_uids:
+                self._schedule_disconnect_resolution(uid)
+            try:
+                asyncio.create_task(ws.close())
+            except Exception:
+                pass
 
     async def broadcast(self, event_type: str, data: dict):
         if not self.clients:
             return
         payload = json.dumps({"type": event_type, "data": data})
-        stale = set()
-        for ws in list(self.clients):
-            try:
-                await ws.send(payload)
-            except Exception:
-                stale.add(ws)
-        self.clients -= stale
+        results = await asyncio.gather(
+            *(self._safe_send(ws, payload) for ws in list(self.clients))
+        )
+        self._cleanup_stale_clients({ws for ws in results if ws is not None})
 
     async def broadcast_state(self):
         if not self.clients:
             return
+        coros = []
         for ws in list(self.clients):
             user_id = getattr(ws, "user_id", None)
-            try:
-                state = self.get_public_state(for_user_id=user_id)
-                await ws.send(json.dumps({"type": "ROOM_STATE_SYNC", "data": state}))
-            except Exception:
-                pass
+            payload = json.dumps({"type": "ROOM_STATE_SYNC", "data": self.get_public_state(for_user_id=user_id)})
+            coros.append(self._safe_send(ws, payload))
+        results = await asyncio.gather(*coros)
+        self._cleanup_stale_clients({ws for ws in results if ws is not None})
 
     def select_franchise(self, user_id: str, team_id: str):
         if team_id not in self.teams:
@@ -299,8 +403,110 @@ class AuctionRoom:
         await self.load_next_player()
         return True, "Auction started"
 
+    def sync_auto_not_interested(self):
+        """Automatically mark active franchises as not interested when they cannot legally place the next bid."""
+        if self.status not in ("AUCTION_ACTIVE", "BIDDING") or not self.current_player:
+            return []
+
+        bidding_team_ids = self.get_bidding_team_ids()
+        bidding_set = set(bidding_team_ids)
+        for stale_tid in list(self.not_interested_teams):
+            if stale_tid not in bidding_set:
+                self.not_interested_teams.discard(stale_tid)
+                self.not_interested_reasons.pop(stale_tid, None)
+
+        next_bid = get_next_valid_bid(self.current_bid, self.current_player["reservePrice"])
+        is_overseas = bool(self.current_player.get("overseas"))
+        auto_passed = []
+
+        for tid in bidding_team_ids:
+            if tid == self.highest_bidder or tid in self.not_interested_teams:
+                continue
+            team = self.teams[tid]
+            reason = None
+            if team["purse"] < next_bid:
+                reason = "insufficient_purse"
+            elif len(team["squad"]) >= self.settings["maxSquad"]:
+                reason = "squad_full"
+            elif is_overseas and team["overseasCount"] >= self.settings["maxOverseas"]:
+                reason = "overseas_limit"
+
+            if reason:
+                self.not_interested_teams.add(tid)
+                self.not_interested_reasons[tid] = reason
+                auto_passed.append((tid, reason))
+
+        return auto_passed
+
+    def _compute_resolution(self):
+        if self.status not in ("AUCTION_ACTIVE", "BIDDING") or not self.current_player or self.is_paused:
+            return False, False
+        bidding_set = set(self.get_bidding_team_ids())
+        if not bidding_set:
+            return False, False
+        if self.highest_bidder:
+            competing = bidding_set - {self.highest_bidder}
+            return competing.issubset(self.not_interested_teams), False
+        return False, bidding_set.issubset(self.not_interested_teams)
+
+    async def evaluate_bidding_resolution(self):
+        if self.status not in ("AUCTION_ACTIVE", "BIDDING") or not self.current_player or self.is_paused:
+            return False
+        self.sync_auto_not_interested()
+        resolve_sold, resolve_unsold = self._compute_resolution()
+        if resolve_sold:
+            self.status = "PLAYER_RESOLVING"
+            await self.broadcast_state()
+            await self.process_sold(automatic=True)
+            return True
+        if resolve_unsold:
+            self.status = "PLAYER_RESOLVING"
+            await self.broadcast_state()
+            await self.process_unsold()
+            return True
+        await self.broadcast_state()
+        return False
+
+    async def _finish_player_loading(self, generation: int):
+        try:
+            await asyncio.sleep(1.8)
+            if generation != self._auction_generation or self.code not in ROOMS or not self.current_player:
+                return
+            self.status = "AUCTION_ACTIVE"
+            self.timer_remaining = 0
+            self.sync_auto_not_interested()
+            resolve_sold, resolve_unsold = self._compute_resolution()
+            if resolve_sold or resolve_unsold:
+                self.status = "PLAYER_RESOLVING"
+
+            await self.broadcast("AUCTION_ACTIVE", {
+                "player": self.current_player,
+                "timer": self.timer_remaining,
+                "nextBid": get_next_valid_bid(0.0, self.current_player["reservePrice"])
+            })
+            await self.broadcast_state()
+
+            if resolve_sold:
+                await self.process_sold(automatic=True)
+            elif resolve_unsold:
+                await self.process_unsold()
+        except asyncio.CancelledError:
+            pass
+
+    async def _finish_post_resolution_delay(self, generation: int, delay: float):
+        try:
+            await asyncio.sleep(delay)
+            if generation != self._auction_generation or self.code not in ROOMS:
+                return
+            if self.settings.get("autoNextPlayer", True):
+                await self.load_next_player()
+        except asyncio.CancelledError:
+            pass
+
     async def load_next_player(self):
-        # Cancel any pending timer from an external caller
+        self._cancel_transition_task()
+        gen = self._auction_generation
+
         if self.timer_task and self.timer_task is not asyncio.current_task() and not self.timer_task.done():
             self.timer_task.cancel()
 
@@ -312,7 +518,9 @@ class AuctionRoom:
             self.highest_bidder_name = None
             self.bid_history = []
             self.not_interested_teams = set()
+            self.not_interested_reasons = {}
             self.timer_remaining = 0
+            self.is_paused = False
             self.status = "PLAYER_LOADING"
             
             logger.info(f"Room {self.code}: Loading player #{self.queue_index + 1} - {self.current_player['name']}")
@@ -323,17 +531,7 @@ class AuctionRoom:
             })
             await self.broadcast_state()
 
-            # Cinematic intro pause (1.8s) before bidding opens automatically
-            await asyncio.sleep(1.8)
-
-            self.status = "AUCTION_ACTIVE"
-            self.timer_remaining = 0
-            await self.broadcast("AUCTION_ACTIVE", {
-                "player": self.current_player,
-                "timer": self.timer_remaining,
-                "nextBid": get_next_valid_bid(0.0, self.current_player["reservePrice"])
-            })
-            await self.broadcast_state()
+            self._transition_task = asyncio.create_task(self._finish_player_loading(gen))
 
         else:
             # Reached end of current queue
@@ -341,6 +539,9 @@ class AuctionRoom:
             self.current_player = None
             self.current_bid = 0.0
             self.highest_bidder = None
+            self.highest_bidder_name = None
+            self.not_interested_teams = set()
+            self.not_interested_reasons = {}
             logger.info(f"Room {self.code}: Queue completed. Auction complete.")
             await self.broadcast("AUCTION_COMPLETE", {
                 "totalSold": len(self.transactions),
@@ -360,6 +561,7 @@ class AuctionRoom:
             return False, "There is no open player to close."
         if sold and not self.highest_bidder:
             return False, "Place a bid before marking this player sold."
+        self.status = "PLAYER_RESOLVING"
         if sold:
             await self.process_sold()
         else:
@@ -378,24 +580,13 @@ class AuctionRoom:
         if team_id == self.highest_bidder:
             return False, "Your franchise holds the highest bid and cannot pass."
         if team_id in self.not_interested_teams:
-            return False, "Your franchise already passed on this player."
-        self.not_interested_teams.add(team_id)
+            return False, "Your franchise already marked this player as not interested."
 
-        connected_user_ids = {
-            getattr(client, "user_id", None) for client in self.clients
-        }
-        active_team_ids = {
-            p.get("teamId")
-            for participant_id, p in self.participants.items()
-            if participant_id in connected_user_ids and p.get("teamId") in self.teams
-        }
-        resolve_as_sold = False
-        resolve_as_unsold = False
-        if self.highest_bidder:
-            competing_team_ids = active_team_ids - {self.highest_bidder}
-            resolve_as_sold = competing_team_ids.issubset(self.not_interested_teams)
-        else:
-            resolve_as_unsold = bool(active_team_ids) and active_team_ids.issubset(self.not_interested_teams)
+        self.not_interested_teams.add(team_id)
+        self.not_interested_reasons[team_id] = "passed"
+        self.sync_auto_not_interested()
+
+        resolve_as_sold, resolve_as_unsold = self._compute_resolution()
 
         # Lock bidding synchronously before the first await so a concurrent bid
         # cannot arrive after the final pass but before the sale is recorded.
@@ -420,6 +611,8 @@ class AuctionRoom:
         return True, "Your franchise passed on this player"
 
     async def process_sold(self, automatic=False):
+        self._cancel_transition_task()
+        gen = self._auction_generation
         self.status = "SOLD"
         winning_team = self.teams[self.highest_bidder]
         sold_price = self.current_bid
@@ -438,8 +631,11 @@ class AuctionRoom:
         if player.get("overseas"):
             winning_team["overseasCount"] += 1
 
+        # Remove from unsold_list if player was re-called or from unsold round
+        self.unsold_list = [u for u in self.unsold_list if u["id"] != player["id"]]
+
         tx = {
-            "id": f"tx_{int(time.time()*1000)}",
+            "id": f"tx_{int(time.time()*1000)}_{player['id']}",
             "roomCode": self.code,
             "playerId": player["id"],
             "playerName": player["name"],
@@ -477,15 +673,15 @@ class AuctionRoom:
 
         # Automatic progression after configured transition (default 2.5s)
         transition = float(self.settings.get("transitionSeconds", 2.5))
-        await asyncio.sleep(transition)
-
-        if self.settings.get("autoNextPlayer", True):
-            await self.load_next_player()
+        self._transition_task = asyncio.create_task(self._finish_post_resolution_delay(gen, transition))
 
     async def process_unsold(self):
+        self._cancel_transition_task()
+        gen = self._auction_generation
         self.status = "UNSOLD"
         player = self.current_player
-        self.unsold_list.append(player)
+        if not any(u["id"] == player["id"] for u in self.unsold_list):
+            self.unsold_list.append(player)
 
         logger.info(f"Room {self.code}: {player['name']} UNSOLD at base ₹{player['reservePrice']} Cr")
         await self.broadcast("PLAYER_UNSOLD", {
@@ -496,10 +692,7 @@ class AuctionRoom:
 
         # Automatic progression after configured transition (default 2.5s)
         transition = float(self.settings.get("transitionSeconds", 2.5))
-        await asyncio.sleep(transition)
-
-        if self.settings.get("autoNextPlayer", True):
-            await self.load_next_player()
+        self._transition_task = asyncio.create_task(self._finish_post_resolution_delay(gen, transition))
 
     async def place_bid(self, user_id: str, client_bid_amount: float = None):
         if self.status not in ("AUCTION_ACTIVE", "BIDDING"):
@@ -548,7 +741,6 @@ class AuctionRoom:
         self.highest_bidder = team_id
         self.highest_bidder_name = team["name"]
         self.status = "BIDDING"
-        
         self.timer_remaining = 0
 
         bid_entry = {
@@ -563,6 +755,12 @@ class AuctionRoom:
         }
         self.bid_history.append(bid_entry)
 
+        # Auto-mark any competing active teams that can no longer afford nextValidBid (or hit limits)
+        self.sync_auto_not_interested()
+        resolve_sold, _ = self._compute_resolution()
+        if resolve_sold:
+            self.status = "PLAYER_RESOLVING"
+
         logger.info(f"Room {self.code}: BID placed by {team['name']} for ₹{bid_amount} Cr")
         await self.broadcast("BID_PLACED", {
             "bid": bid_entry,
@@ -571,6 +769,10 @@ class AuctionRoom:
             "timerRemaining": self.timer_remaining
         })
         await self.broadcast_state()
+
+        if resolve_sold:
+            await self.process_sold(automatic=True)
+
         return True, "Bid placed successfully"
 
     # Emergency Host Controls
@@ -597,12 +799,15 @@ class AuctionRoom:
         self.timer_remaining = max(1, self.pause_remaining)
         logger.info(f"Room {self.code}: Auction RESUMED by host.")
         await self.broadcast("AUCTION_RESUMED", {"timer": self.timer_remaining})
-        await self.broadcast_state()
+        await self.evaluate_bidding_resolution()
         return True, "Auction resumed"
 
     async def skip_player(self, user_id: str):
         if user_id != self.host_user_id:
             return False, "Host only action."
+        if self.status in ("SOLD", "UNSOLD"):
+            await self.load_next_player()
+            return True, "Loaded next player"
         if not self.current_player:
             return False, "No active player to skip."
         
@@ -610,11 +815,73 @@ class AuctionRoom:
         if self.timer_task and not self.timer_task.done():
             self.timer_task.cancel()
         
-        # Add to unsold/review list
-        self.unsold_list.append(self.current_player)
+        # Add to unsold/review list without duplicating
+        if not any(u["id"] == self.current_player["id"] for u in self.unsold_list):
+            self.unsold_list.append(self.current_player)
         await self.broadcast("PLAYER_SKIPPED", {"player": self.current_player})
         await self.load_next_player()
         return True, "Player skipped"
+
+    async def call_player_to_bid(self, user_id: str, player_id: str):
+        if user_id != self.host_user_id:
+            return False, "Only the auctioneer (host) can bring a player to the bid."
+        if self.status == "WAITING":
+            return False, "Start the auction first before calling a player."
+        if self.is_paused:
+            return False, "Resume the auction before calling a player."
+        if not player_id:
+            return False, "Player ID is required."
+        if any(tx["playerId"] == player_id for tx in self.transactions):
+            return False, "This player has already been sold."
+        if self.current_player and self.current_player["id"] == player_id and self.status in ("PLAYER_LOADING", "AUCTION_ACTIVE", "BIDDING", "PLAYER_RESOLVING"):
+            return False, "This player is already on the bidding podium."
+        if self.status in ("BIDDING", "PLAYER_RESOLVING"):
+            return False, "Close or finish bidding on the current player before calling another player."
+
+        target_player = None
+        for idx in range(len(self.unsold_list)):
+            if self.unsold_list[idx]["id"] == player_id:
+                target_player = self.unsold_list.pop(idx)
+                break
+
+        found_queue_idx = None
+        for idx, qp in enumerate(self.queue):
+            if qp["id"] == player_id:
+                found_queue_idx = idx
+                break
+
+        if found_queue_idx is not None:
+            popped = self.queue.pop(found_queue_idx)
+            if target_player is None:
+                target_player = popped
+            if found_queue_idx <= self.queue_index:
+                self.queue_index -= 1
+
+        if target_player is None:
+            for sp in SEEDED_PLAYERS:
+                if sp["id"] == player_id:
+                    target_player = dict(sp)
+                    break
+
+        if target_player is None:
+            return False, "Player not found in the auction pool."
+
+        # If a player with 0 bids was on the podium, put them right after the called player so they are not lost
+        if self.current_player and self.status in ("PLAYER_LOADING", "AUCTION_ACTIVE"):
+            displaced = self.current_player
+            if 0 <= self.queue_index < len(self.queue) and self.queue[self.queue_index]["id"] == displaced["id"]:
+                self.queue[self.queue_index] = target_player
+                self.queue.insert(self.queue_index + 1, displaced)
+                self.queue_index -= 1
+            else:
+                self.queue.insert(max(0, self.queue_index + 1), target_player)
+        else:
+            self.queue.insert(max(0, self.queue_index + 1), target_player)
+
+        logger.info(f"Room {self.code}: Host called {target_player['name']} directly to the bidding podium.")
+        await self.broadcast("PLAYER_CALLED_TO_BID", {"player": target_player})
+        await self.load_next_player()
+        return True, f"Brought {target_player['name']} to the bidding podium"
 
     async def undo_last_sale(self, user_id: str):
         return False, "Undo option has been removed."
@@ -727,9 +994,38 @@ async def handle_websocket(websocket):
 
                 room = current_room
                 leaving_user_id = user_id
+                room._cancel_disconnect_task(leaving_user_id)
                 leaving_participant = room.participants.pop(leaving_user_id, None)
+                leaving_team_id = leaving_participant.get("teamId") if leaving_participant else None
                 room.clients.discard(websocket)
                 room.release_franchise(leaving_user_id)
+
+                if leaving_team_id:
+                    room.not_interested_teams.discard(leaving_team_id)
+                    room.not_interested_reasons.pop(leaving_team_id, None)
+                    if room.highest_bidder == leaving_team_id and room.status in ("AUCTION_ACTIVE", "BIDDING", "PLAYER_RESOLVING"):
+                        # Do not award an open player to a franchise whose controller just exited
+                        room.bid_history = [b for b in room.bid_history if b["teamId"] != leaving_team_id]
+                        bidding_set = set(room.get_bidding_team_ids())
+                        fallback_bid = None
+                        for b in reversed(room.bid_history):
+                            if b["teamId"] in bidding_set and b["teamId"] not in room.not_interested_teams:
+                                fallback_bid = b
+                                break
+                        if fallback_bid:
+                            room.current_bid = fallback_bid["amount"]
+                            room.highest_bidder = fallback_bid["teamId"]
+                            room.highest_bidder_name = fallback_bid["teamName"]
+                            room.status = "BIDDING"
+                        else:
+                            room.current_bid = 0.0
+                            room.highest_bidder = None
+                            room.highest_bidder_name = None
+                            room.status = "AUCTION_ACTIVE"
+                        # Clear prior low-purse auto-passes so remaining teams are re-evaluated at the new price
+                        for tid in [k for k, v in room.not_interested_reasons.items() if v == "insufficient_purse"]:
+                            room.not_interested_teams.discard(tid)
+                            room.not_interested_reasons.pop(tid, None)
 
                 if leaving_user_id == room.host_user_id and room.participants:
                     # Keep the room manageable after its host exits.
@@ -757,17 +1053,23 @@ async def handle_websocket(websocket):
                     await room.broadcast("PARTICIPANT_LEFT", {
                         "userId": leaving_user_id,
                         "name": leaving_participant.get("name", "Participant") if leaving_participant else "Participant",
+                        "teamId": leaving_team_id,
                         "newHostUserId": room.host_user_id
                     })
-                    await room.broadcast_state()
+                    resolved = await room.evaluate_bidding_resolution()
+                    if not resolved:
+                        await room.broadcast_state()
                 else:
+                    room._cancel_transition_task()
+                    for d_uid in list(room._disconnect_tasks.keys()):
+                        room._cancel_disconnect_task(d_uid)
                     ROOMS.pop(room.code, None)
 
                 current_room = None
                 user_id = None
                 websocket.user_id = None
 
-            if msg_type == "CREATE_ROOM":
+            elif msg_type == "CREATE_ROOM":
                 host_name = data.get("hostName", "Auctioneer").strip() or "Auctioneer"
                 room_name = data.get("auctionName", "IPL Mega Auction").strip() or "IPL Mega Auction"
                 host_user_id = data.get("userId") or f"usr_{int(time.time()*1000)}"
@@ -828,6 +1130,10 @@ async def handle_websocket(websocket):
                 
                 current_room = room
                 user_id = req_user_id
+                room._cancel_disconnect_task(user_id)
+                for old_ws in list(room.clients):
+                    if old_ws is not websocket and getattr(old_ws, "user_id", None) == user_id:
+                        room.clients.discard(old_ws)
                 websocket.user_id = user_id
                 room.clients.add(websocket)
 
@@ -930,6 +1236,16 @@ async def handle_websocket(websocket):
                 if not ok:
                     await websocket.send(json.dumps({"type": "ACTION_ERROR", "data": {"message": msg_text}}))
 
+            elif msg_type == "CALL_PLAYER_TO_BID":
+                if not current_room or not user_id:
+                    continue
+                player_id = data.get("playerId")
+                ok, msg_text = await current_room.call_player_to_bid(user_id, player_id)
+                if not ok:
+                    await websocket.send(json.dumps({"type": "ACTION_ERROR", "data": {"message": msg_text}}))
+                else:
+                    await websocket.send(json.dumps({"type": "ACTION_SUCCESS", "data": {"message": msg_text}}))
+
             elif msg_type == "START_UNSOLD_ROUND":
                 if not current_room or not user_id:
                     continue
@@ -954,6 +1270,8 @@ async def handle_websocket(websocket):
     finally:
         if current_room:
             current_room.clients.discard(websocket)
+            if user_id and user_id not in current_room.get_connected_user_ids():
+                current_room._schedule_disconnect_resolution(user_id)
             # Do not immediately delete participant on momentary refresh to allow smooth reconnection!
 
 
@@ -1045,7 +1363,9 @@ async def main():
         handle_websocket,
         "0.0.0.0",
         PORT,
-        process_request=process_http
+        process_request=process_http,
+        ping_interval=5,
+        ping_timeout=5,
     )
     logger.info(f"🌐 Unified Server (Web App + WebSocket) running on port {PORT}")
     logger.info(f"📱 Local / LAN URL: http://localhost:{PORT}")
@@ -1055,7 +1375,13 @@ async def main():
     # Also support secondary port 5001 if different for backwards compatibility
     if WS_PORT != PORT:
         try:
-            legacy_ws = await websockets.serve(handle_websocket, "0.0.0.0", WS_PORT)
+            legacy_ws = await websockets.serve(
+                handle_websocket,
+                "0.0.0.0",
+                WS_PORT,
+                ping_interval=5,
+                ping_timeout=5,
+            )
             logger.info(f"⚡ Secondary WebSocket port running at: ws://localhost:{WS_PORT}")
             servers.append(legacy_ws.wait_closed())
         except Exception as e:

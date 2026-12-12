@@ -10,11 +10,32 @@ const state = {
   userName: localStorage.getItem("ipl_auction_name") || "",
   isHost: false,
   myTeamId: null,
+  inspectedSquadTeamId: null,
   roomState: null,
   allPlayers: [],
   allTeams: [],
   activeArenaSubTab: "arenaMainTab"
 };
+
+function normalizeRole(role) {
+  const r = String(role || "").trim().toLowerCase();
+  if (r === "wk" || r.includes("wicketkeeper")) return "Wicketkeeper Batter";
+  if (r.includes("all-rounder") || r.includes("all rounder") || r === "allrounder") return "All-rounder";
+  if (r.includes("bowler")) return "Bowler";
+  if (r.includes("batter") || r.includes("batsman")) return "Batter";
+  return role || "Batter";
+}
+
+function getActiveFranchises(roomState) {
+  if (!roomState || !roomState.teams) return [];
+  const teamsObj = roomState.teams;
+  if (Array.isArray(roomState.activeTeamIds)) {
+    return roomState.activeTeamIds.map((tid) => teamsObj[tid]).filter(Boolean);
+  }
+  return Object.values(teamsObj).filter(
+    (t) => Boolean(t.controlledBy) || (t.squadSize || 0) > 0
+  );
+}
 
 // Save user id
 localStorage.setItem("ipl_auction_user", state.userId);
@@ -161,8 +182,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const countEl = document.getElementById("allPlayersTotalCount");
     const poolCountEl = document.getElementById("poolTotalCount");
+    const queueViewAllEl = document.getElementById("queueViewAllCount");
     if (countEl) countEl.textContent = playersRes.length;
     if (poolCountEl) poolCountEl.textContent = playersRes.length;
+    if (queueViewAllEl) queueViewAllEl.textContent = playersRes.length;
   } catch (err) {
     console.error("Error loading seed data:", err);
   }
@@ -291,9 +314,19 @@ function setupHostControls() {
   const startUnsoldBtn = document.getElementById("btnStartUnsoldRound");
   const closeSoldBtn = document.getElementById("closePlayerSoldBtn");
   const closeUnsoldBtn = document.getElementById("closePlayerUnsoldBtn");
+  const hostCallPlayerBtn = document.getElementById("hostCallPlayerBtn");
 
   if (closeSoldBtn) closeSoldBtn.addEventListener("click", () => window.auctionSocket.send("CLOSE_PLAYER_SOLD", {}));
   if (closeUnsoldBtn) closeUnsoldBtn.addEventListener("click", () => window.auctionSocket.send("CLOSE_PLAYER_UNSOLD", {}));
+  if (hostCallPlayerBtn) {
+    hostCallPlayerBtn.addEventListener("click", () => {
+      switchArenaSubTab("arenaPlayersTab");
+      const searchEl = document.getElementById("poolSearchInput");
+      if (searchEl) {
+        setTimeout(() => searchEl.focus(), 50);
+      }
+    });
+  }
 
   if (pauseBtn) {
     pauseBtn.addEventListener("click", () => {
@@ -350,11 +383,7 @@ function setupNavigationHandlers() {
   document.querySelectorAll(".mobile-nav-item").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (btn.id === "mobileSquadNavBtn") {
-        const squadModal = document.getElementById("fullSquadModal");
-        if (squadModal) {
-          squadModal.classList.remove("hidden");
-          renderFullSquadModal();
-        }
+        openTeamSquadModal(state.myTeamId);
       } else {
         switchArenaSubTab(btn.dataset.tab);
       }
@@ -406,8 +435,7 @@ function setupModalHandlers() {
 
   if (squadModalBtn && squadModal) {
     squadModalBtn.addEventListener("click", () => {
-      squadModal.classList.remove("hidden");
-      renderFullSquadModal();
+      openTeamSquadModal(state.myTeamId);
     });
   }
 
@@ -436,6 +464,7 @@ function setupSocketListeners() {
     state.roomCode = null;
     state.roomState = null;
     state.myTeamId = null;
+    state.inspectedSquadTeamId = null;
     state.isHost = false;
     state.activeArenaSubTab = "arenaMainTab";
     localStorage.removeItem("ipl_auction_room");
@@ -451,6 +480,23 @@ function setupSocketListeners() {
   sock.on("ROOM_STATE_SYNC", (roomState) => {
     state.roomState = roomState;
     applyRoomState(roomState);
+    const squadModal = document.getElementById("fullSquadModal");
+    if (squadModal && !squadModal.classList.contains("hidden")) {
+      renderFullSquadModal(state.inspectedSquadTeamId || state.myTeamId);
+    }
+  });
+
+  sock.on("PARTICIPANT_LEFT", (data) => {
+    if (data && data.name) {
+      showNotification(`${data.name} exited the auction room.`);
+    }
+  });
+
+  sock.on("PLAYER_CALLED_TO_BID", (data) => {
+    if (data && data.player) {
+      showNotification(`🎯 Auctioneer called ${data.player.name} to the bidding podium!`);
+    }
+    switchArenaSubTab("arenaMainTab");
   });
 
   sock.on("BID_PLACED", (data) => {
@@ -778,16 +824,61 @@ function renderArena(roomState) {
 
     bidBtn.disabled = !canBid;
     const passBtn = document.getElementById("passPlayerBtn");
+    const reasons = roomState.notInterestedReasons || {};
+    const myReason = state.myTeamId ? reasons[state.myTeamId] : null;
     if (passBtn) {
       const canPass = Boolean(myTeam) && !roomState.myTeamNotInterested && roomState.highestBidder !== state.myTeamId && ["AUCTION_ACTIVE", "BIDDING"].includes(roomState.room.status) && !roomState.room.isPaused;
       passBtn.disabled = !canPass;
-      passBtn.textContent = roomState.myTeamNotInterested ? "PASSED ON THIS PLAYER" : "NOT INTERESTED · PASS";
+      if (roomState.myTeamNotInterested) {
+        if (myReason === "insufficient_purse") passBtn.textContent = "AUTO NOT INTERESTED · LOW PURSE";
+        else if (myReason === "squad_full") passBtn.textContent = "AUTO NOT INTERESTED · SQUAD FULL";
+        else if (myReason === "overseas_limit") passBtn.textContent = "AUTO NOT INTERESTED · OVERSEAS FULL";
+        else passBtn.textContent = "PASSED ON THIS PLAYER";
+      } else {
+        passBtn.textContent = "NOT INTERESTED · PASS";
+      }
     }
     const interestStatus = document.getElementById("playerInterestStatus");
     if (interestStatus) {
-      const passed = roomState.notInterestedTeams || [];
-      const shortNames = passed.map((teamId) => roomState.teams[teamId]?.shortName).filter(Boolean);
-      interestStatus.textContent = shortNames.length ? `Passed: ${shortNames.join(", ")}` : "No franchises have passed yet";
+      const passedIds = roomState.notInterestedTeams || [];
+      const waitingIds = Array.isArray(roomState.waitingForTeams) ? roomState.waitingForTeams : [];
+      const reasonLabels = {
+        insufficient_purse: "Low Purse",
+        squad_full: "Squad Full",
+        overseas_limit: "8 Overseas Max",
+        passed: "Passed"
+      };
+      const parts = [];
+      if (waitingIds.length > 0 && ["AUCTION_ACTIVE", "BIDDING"].includes(roomState.room.status)) {
+        const waitingChips = waitingIds
+          .map((tid) => {
+            const t = roomState.teams[tid];
+            return t ? `<span class="interest-chip chip-waiting">${t.shortName}</span>` : "";
+          })
+          .filter(Boolean)
+          .join(" ");
+        if (waitingChips) {
+          parts.push(`<div class="interest-row"><span class="interest-label">⏳ Waiting for:</span> ${waitingChips}</div>`);
+        }
+      }
+      if (passedIds.length > 0) {
+        const passedChips = passedIds
+          .map((tid) => {
+            const t = roomState.teams[tid];
+            if (!t) return "";
+            const r = reasons[tid];
+            const tag = r && r !== "passed" ? ` (${reasonLabels[r] || r})` : "";
+            return `<span class="interest-chip chip-passed">${t.shortName}${tag}</span>`;
+          })
+          .filter(Boolean)
+          .join(" ");
+        if (passedChips) {
+          parts.push(`<div class="interest-row"><span class="interest-label">⏭️ Not Interested:</span> ${passedChips}</div>`);
+        }
+      }
+      interestStatus.innerHTML = parts.length
+        ? parts.join("")
+        : `<span class="interest-empty">All active franchises eligible to bid</span>`;
     }
     if (!canBid && errReason) {
       errHint.textContent = errReason;
@@ -797,8 +888,8 @@ function renderArena(roomState) {
     }
   }
 
-  // Right Column: All 10 Franchises
-  renderAllFranchisesList(roomState.teams, roomState.highestBidder);
+  // Right Column: Active Franchises
+  renderAllFranchisesList(roomState);
 
   // Right Column: Bid History Stream
   renderBidStream(roomState.bidHistory);
@@ -860,10 +951,7 @@ function renderQueuePeek(roomState) {
   const previewList = document.getElementById("queueListPreview");
   if (!previewList) return;
 
-  const currentIdx = roomState.queueIndex;
-  const upcoming = (roomState.upcomingQueue && roomState.upcomingQueue.length > 0)
-    ? roomState.upcomingQueue
-    : state.allPlayers.slice(currentIdx + 1, currentIdx + 6);
+  const upcoming = Array.isArray(roomState.upcomingQueue) ? roomState.upcomingQueue : [];
 
   if (upcoming.length === 0) {
     previewList.innerHTML = `<div class="empty-state-text">Final player in queue!</div>`;
@@ -886,21 +974,50 @@ function renderQueuePeek(roomState) {
     .join("");
 }
 
-// Render All 10 Franchises Live Table
-function renderAllFranchisesList(teams, highestBidderId) {
+// Render Active Franchises Live Table
+function renderAllFranchisesList(roomState) {
   const listEl = document.getElementById("allFranchisesList");
-  if (!listEl || !teams) return;
+  if (!listEl || !roomState || !roomState.teams) return;
 
-  const teamArr = Object.values(teams);
+  const teamArr = getActiveFranchises(roomState);
+  if (teamArr.length === 0) {
+    listEl.innerHTML = `<div class="empty-state-text">No franchises selected yet.</div>`;
+    return;
+  }
+
+  const highestBidderId = roomState.highestBidder;
+  const passedSet = new Set(roomState.notInterestedTeams || []);
+  const waitingSet = new Set(roomState.waitingForTeams || []);
+  const reasons = roomState.notInterestedReasons || {};
+  const isBiddingOpen = ["AUCTION_ACTIVE", "BIDDING"].includes(roomState.room?.status);
+
   listEl.innerHTML = teamArr
     .map((t) => {
       const isLeader = t.id === highestBidderId;
-      const leaderClass = isLeader ? "franchise-mini-row active-leader" : "franchise-mini-row";
+      let statusTag = "";
+      let extraClass = "";
+
+      if (isLeader) {
+        extraClass = " active-leader";
+        statusTag = `<span class="mini-status-pill pill-leading">LEADING</span>`;
+      } else if (!t.controlledBy) {
+        extraClass = " team-exited";
+        statusTag = `<span class="mini-status-pill pill-exited">EXITED</span>`;
+      } else if (isBiddingOpen && passedSet.has(t.id)) {
+        extraClass = " team-passed";
+        const r = reasons[t.id];
+        const label = r === "insufficient_purse" ? "LOW PURSE" : r === "squad_full" ? "FULL" : r === "overseas_limit" ? "OS MAX" : "PASSED";
+        statusTag = `<span class="mini-status-pill pill-passed">${label}</span>`;
+      } else if (isBiddingOpen && waitingSet.has(t.id)) {
+        statusTag = `<span class="mini-status-pill pill-waiting">WAITING</span>`;
+      }
+
       return `
-        <div class="${leaderClass}">
+        <div class="franchise-mini-row clickable-row${extraClass}" onclick="openTeamSquadModal('${t.id}')" title="Click to inspect ${t.name} squad">
           <div class="mini-team-left">
             <img src="${window.getTeamLogoSrc ? window.getTeamLogoSrc(t.id) : t.logo}" class="mini-team-logo" alt="${t.shortName}" onerror="this.src='/assets/logos/${t.id}.svg'">
             <span class="mini-team-code" style="color: ${t.primaryColor};">${t.shortName}</span>
+            ${statusTag}
           </div>
           <div class="mini-team-right">
             <span class="mini-team-count">${t.squadSize}/25 (${t.overseasCount}✈️)</span>
@@ -995,6 +1112,15 @@ function hideCelebrations() {
 // ============================================================
 // FULL ALL PLAYERS POOL (Seen by ALL players in the auction!)
 // ============================================================
+function callPlayerToBid(playerId) {
+  if (!state.isHost) {
+    showNotification("Only the host (auctioneer) can bring a player to bid.");
+    return;
+  }
+  window.auctionSocket.send("CALL_PLAYER_TO_BID", { playerId });
+}
+window.callPlayerToBid = callPlayerToBid;
+
 function renderAllPlayersPool() {
   const container = document.getElementById("poolGridContainer");
   const search = document.getElementById("poolSearchInput")?.value.toLowerCase() || "";
@@ -1004,13 +1130,12 @@ function renderAllPlayersPool() {
 
   if (!container || !state.allPlayers) return;
 
-  // If active room has a specific shuffled queue order, sort allPlayers to match it
-  if (state.roomState && state.roomState.queueOrder && state.roomState.queueOrder.length > 0) {
-    const orderMap = new Map(state.roomState.queueOrder.map((id, index) => [id, index]));
-    state.allPlayers.sort((a, b) => (orderMap.get(a.id) ?? 9999) - (orderMap.get(b.id) ?? 9999));
-  }
+  const orderMap = new Map(
+    (state.roomState?.queueOrder || []).map((id, index) => [id, index])
+  );
+  const unsoldSet = new Set(state.roomState?.unsoldPlayerIds || []);
 
-  // Build map of sold players from transactions
+  // Build map of sold players from full server transactions
   const txMap = {};
   if (state.roomState && state.roomState.transactions) {
     state.roomState.transactions.forEach((tx) => {
@@ -1018,25 +1143,30 @@ function renderAllPlayersPool() {
     });
   }
 
-  // Set of unsold players
   const currentPid = state.roomState?.currentPlayer?.id;
-  const queueIdx = state.roomState?.queueIndex ?? -1;
+  const orderedPlayers = [...state.allPlayers].sort((a, b) => {
+    const rankA = orderMap.has(a.id) ? orderMap.get(a.id) : (unsoldSet.has(a.id) ? 5000 : 9000);
+    const rankB = orderMap.has(b.id) ? orderMap.get(b.id) : (unsoldSet.has(b.id) ? 5000 : 9000);
+    return rankA - rankB;
+  });
 
-  const filtered = state.allPlayers.filter((p, idx) => {
-    const matchName = p.name.toLowerCase().includes(search) || p.country.toLowerCase().includes(search);
-    const matchRole = role === "ALL" || p.role === role;
-    const matchStar = starFilter === "ALL" || String(p.starValue) === starFilter;
-
-    // Determine status
+  const entries = orderedPlayers.map((p) => {
     let playerStatus = "UPCOMING";
     if (txMap[p.id]) {
       playerStatus = "SOLD";
+    } else if (unsoldSet.has(p.id)) {
+      playerStatus = "UNSOLD";
     } else if (p.id === currentPid) {
       playerStatus = "CURRENT";
-    } else if (idx <= queueIdx && !txMap[p.id]) {
-      playerStatus = "UNSOLD";
     }
+    const queuePos = orderMap.has(p.id) ? orderMap.get(p.id) + 1 : null;
+    return { p, playerStatus, queuePos };
+  });
 
+  const filtered = entries.filter(({ p, playerStatus }) => {
+    const matchName = p.name.toLowerCase().includes(search) || p.country.toLowerCase().includes(search);
+    const matchRole = role === "ALL" || normalizeRole(p.role) === role;
+    const matchStar = starFilter === "ALL" || String(p.starValue) === starFilter;
     const matchStatus = status === "ALL" || status === playerStatus;
     return matchName && matchRole && matchStar && matchStatus;
   });
@@ -1052,24 +1182,30 @@ function renderAllPlayersPool() {
   }
 
   container.innerHTML = filtered
-    .map((p, idx) => {
+    .map(({ p, playerStatus, queuePos }) => {
       let statusBadge = "";
       let cardClass = "pool-player-card";
 
-      if (txMap[p.id]) {
+      if (playerStatus === "SOLD") {
         const tx = txMap[p.id];
         cardClass += " status-sold";
-        const teamLogo = window.getTeamLogoSrc ? window.getTeamLogoSrc(tx.teamId) : '';
+        const teamLogo = window.getTeamLogoSrc ? window.getTeamLogoSrc(tx.teamId) : "";
         statusBadge = `<span class="pool-status-badge badge-sold"><img src="${teamLogo}" class="mini-team-logo" style="width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px;" alt="">SOLD to ${tx.teamName} (${formatCrore(tx.finalBid)})</span>`;
-      } else if (p.id === currentPid) {
+      } else if (playerStatus === "CURRENT") {
         cardClass += " status-current";
         statusBadge = `<span class="pool-status-badge badge-current">🔴 CURRENTLY BIDDING</span>`;
-      } else if (idx <= queueIdx && !txMap[p.id]) {
+      } else if (playerStatus === "UNSOLD") {
         cardClass += " status-unsold";
         statusBadge = `<span class="pool-status-badge badge-unsold">UNSOLD (Review Round)</span>`;
       } else {
-        statusBadge = `<span class="pool-status-badge badge-upcoming">UPCOMING (#${idx + 1})</span>`;
+        const posLabel = queuePos !== null ? `#${queuePos}` : "Queue";
+        statusBadge = `<span class="pool-status-badge badge-upcoming">UPCOMING (${posLabel})</span>`;
       }
+
+      const canCallToBid = state.isHost && (playerStatus === "UPCOMING" || playerStatus === "UNSOLD");
+      const callBtnHtml = canCallToBid
+        ? `<button type="button" class="btn-call-player" onclick="callPlayerToBid('${p.id}')">🔨 Bring to Bid</button>`
+        : "";
 
       return `
         <div class="${cardClass}">
@@ -1077,12 +1213,13 @@ function renderAllPlayersPool() {
             <img src="${window.getPlayerPhotoSrc ? window.getPlayerPhotoSrc(p) : (p.imageUrl || '/assets/players/generic.svg')}" class="pool-player-avatar" alt="${p.name}" referrerpolicy="no-referrer" loading="lazy" onerror="if (window.handlePlayerImgError) window.handlePlayerImgError(this, '${p.headshotId || ''}', '${p.id || ''}'); else this.src='/assets/players/generic.svg';">
             <div>
               <div class="pool-player-name">${p.name} <span class="badge-star-mini">${p.starValue || 3}★</span> ${p.overseas ? '✈️' : '🇮🇳'}</div>
-              <div class="pool-player-meta"><span style="color: #ffd700;">${'⭐'.repeat(p.starValue || 3)}</span> • ${p.role} • ${p.auctionCategory || 'Pool'}</div>
+              <div class="pool-player-meta"><span style="color: #ffd700;">${'⭐'.repeat(p.starValue || 3)}</span> • ${normalizeRole(p.role)} • ${p.country}</div>
             </div>
           </div>
           <div class="pool-player-right">
             <div style="font-family: var(--font-mono); font-weight: 800; color: var(--accent-gold); font-size: 0.95rem;">${formatCrore(p.reservePrice)}</div>
             ${statusBadge}
+            ${callBtnHtml}
           </div>
         </div>
       `;
@@ -1090,22 +1227,41 @@ function renderAllPlayersPool() {
     .join("");
 }
 
-// Render Teams Leaderboard in Tab 3
+// Render Active Franchises & Squads in Tab 3
 function renderTeamsLeaderboard() {
   const container = document.getElementById("fullTeamsGridContainer");
   if (!container || !state.roomState) return;
 
-  const teams = Object.values(state.roomState.teams || {});
+  const teams = getActiveFranchises(state.roomState);
+  if (teams.length === 0) {
+    container.innerHTML = `<div class="empty-state-text" style="grid-column: 1 / -1;">No franchises are currently active in this auction.</div>`;
+    return;
+  }
+
   container.innerHTML = teams
     .map((t) => {
-      const spent = 120.0 - t.purse;
+      const spent = (t.initialPurse || 120.0) - t.purse;
+      const squad = t.squad || [];
+      const squadListHtml = squad.length === 0
+        ? `<div class="empty-state-text" style="padding: 8px 0;">No players purchased yet</div>`
+        : squad
+            .map(
+              (p) => `
+                <div class="team-card-squad-item">
+                  <span>${p.name} ${p.overseas ? '✈️' : '🇮🇳'} <small style="color: var(--text-muted);">(${normalizeRole(p.role)})</small></span>
+                  <strong style="font-family: var(--font-mono); color: var(--accent-gold);">${formatCrore(p.finalBid)}</strong>
+                </div>
+              `
+            )
+            .join("");
+
       return `
-        <div class="franchise-card glass-card" style="border-top: 3px solid ${t.primaryColor}; cursor: default;">
+        <div class="franchise-card glass-card team-leaderboard-card" style="border-top: 3px solid ${t.primaryColor}; cursor: default;">
           <div class="team-card-header">
             <img src="${window.getTeamLogoSrc ? window.getTeamLogoSrc(t.id) : t.logo}" alt="${t.name}" class="team-card-logo" onerror="this.src='/assets/logos/${t.id}.svg'">
             <div>
-              <h3 class="team-card-title">${t.name}</h3>
-              <span class="team-card-city">Managed by: ${t.controllerName || "Inactive"}</span>
+              <h3 class="team-card-title">${t.name} ${t.id === state.myTeamId ? '<span class="you-badge">YOU</span>' : ''}</h3>
+              <span class="team-card-city">Managed by: ${t.controllerName || "Exited"}</span>
             </div>
           </div>
           <div class="team-card-stats">
@@ -1118,8 +1274,12 @@ function renderTeamsLeaderboard() {
               <strong>${t.squadSize}/25 (${t.overseasCount}✈️)</strong>
             </div>
           </div>
-          <div style="font-size: 0.75rem; color: var(--text-muted); border-top: 1px solid var(--border-subtle); padding-top: 8px;">
-            Total Spent: <strong style="color: #fff;">${formatCrore(spent)}</strong>
+          <div style="display: flex; justify-content: space-between; align-items: center; font-size: 0.75rem; color: var(--text-muted); border-top: 1px solid var(--border-subtle); padding-top: 8px; margin-bottom: 10px;">
+            <span>Total Spent: <strong style="color: #fff;">${formatCrore(spent)}</strong></span>
+            <button type="button" class="btn-link" onclick="openTeamSquadModal('${t.id}')">Full View →</button>
+          </div>
+          <div class="team-card-squad-list">
+            ${squadListHtml}
           </div>
         </div>
       `;
@@ -1127,24 +1287,47 @@ function renderTeamsLeaderboard() {
     .join("");
 }
 
-// Render Full Squad Modal for Current User
-function renderFullSquadModal() {
+function openTeamSquadModal(teamId) {
+  const squadModal = document.getElementById("fullSquadModal");
+  if (!squadModal) return;
+  const activeTeams = getActiveFranchises(state.roomState);
+  const targetId = teamId || state.myTeamId || (activeTeams[0] ? activeTeams[0].id : null);
+  state.inspectedSquadTeamId = targetId;
+  squadModal.classList.remove("hidden");
+  renderFullSquadModal(targetId);
+}
+window.openTeamSquadModal = openTeamSquadModal;
+
+// Render Full Squad Modal for Any Active Franchise
+function renderFullSquadModal(requestedTeamId) {
   const content = document.getElementById("fullSquadModalContent");
   const title = document.getElementById("fullSquadModalTitle");
   if (!content) return;
 
-  const myTeam = state.myTeamId && state.roomState ? state.roomState.teams[state.myTeamId] : null;
-  if (!myTeam) {
+  const activeTeams = getActiveFranchises(state.roomState);
+  const targetTeamId = requestedTeamId || state.inspectedSquadTeamId || state.myTeamId || (activeTeams[0] ? activeTeams[0].id : null);
+  const targetTeam = targetTeamId && state.roomState ? state.roomState.teams[targetTeamId] : null;
+  if (!targetTeam) {
     content.innerHTML = `<div class="empty-state-text">No franchise selected.</div>`;
     return;
   }
 
-  if (title) title.textContent = `${myTeam.name.toUpperCase()} SQUAD (${myTeam.squadSize}/25)`;
+  state.inspectedSquadTeamId = targetTeam.id;
+  if (title) {
+    title.textContent = `${targetTeam.name.toUpperCase()} SQUAD (${targetTeam.squadSize}/25 · ${formatCrore(targetTeam.purse)} LEFT)`;
+  }
+
+  const switcherHtml = activeTeams.length > 0
+    ? `<div class="modal-team-switcher">${activeTeams
+        .map((t) => `<button type="button" class="modal-team-pill ${t.id === targetTeam.id ? 'active' : ''}" onclick="openTeamSquadModal('${t.id}')">${t.shortName} (${t.squadSize})</button>`)
+        .join("")}</div>`
+    : "";
 
   const categories = ["Wicketkeeper Batter", "Batter", "All-rounder", "Bowler"];
-  content.innerHTML = categories
+  const knownBuckets = new Set(categories);
+  const categorizedHtml = categories
     .map((cat) => {
-      const playersInCat = myTeam.squad.filter((p) => p.role.includes(cat) || (cat === "Batter" && p.role === "Batter"));
+      const playersInCat = (targetTeam.squad || []).filter((p) => normalizeRole(p.role) === cat);
       return `
         <div style="margin-bottom: 16px;">
           <h4 style="font-size: 0.85rem; color: var(--accent-gold); margin-bottom: 8px;">${cat.toUpperCase()}S (${playersInCat.length})</h4>
@@ -1157,8 +1340,8 @@ function renderFullSquadModal() {
                       (p) => `
                 <div style="display: flex; align-items: center; justify-content: space-between; background: rgba(0,0,0,0.3); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border-subtle);">
                   <div>
-                    <div style="font-weight: 700; font-size: 0.82rem;">${p.name} ${p.overseas ? '✈️' : ''}</div>
-                    <div style="font-size: 0.68rem; color: var(--text-muted);">${p.battingStyle || ''}</div>
+                    <div style="font-weight: 700; font-size: 0.82rem;">${p.name} ${p.overseas ? '✈️' : '🇮🇳'}</div>
+                    <div style="font-size: 0.68rem; color: var(--text-muted);">${p.country || ''} · ${p.battingStyle || ''}</div>
                   </div>
                   <strong style="color: var(--accent-green); font-family: var(--font-mono); font-size: 0.85rem;">${formatCrore(p.finalBid)}</strong>
                 </div>
@@ -1171,6 +1354,32 @@ function renderFullSquadModal() {
       `;
     })
     .join("");
+
+  const otherPlayers = (targetTeam.squad || []).filter((p) => !knownBuckets.has(normalizeRole(p.role)));
+  const otherHtml = otherPlayers.length > 0
+    ? `
+      <div style="margin-bottom: 16px;">
+        <h4 style="font-size: 0.85rem; color: var(--accent-gold); margin-bottom: 8px;">OTHER (${otherPlayers.length})</h4>
+        <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px;">
+          ${otherPlayers
+            .map(
+              (p) => `
+                <div style="display: flex; align-items: center; justify-content: space-between; background: rgba(0,0,0,0.3); padding: 8px 12px; border-radius: 6px; border: 1px solid var(--border-subtle);">
+                  <div>
+                    <div style="font-weight: 700; font-size: 0.82rem;">${p.name} ${p.overseas ? '✈️' : '🇮🇳'}</div>
+                    <div style="font-size: 0.68rem; color: var(--text-muted);">${p.role || ''}</div>
+                  </div>
+                  <strong style="color: var(--accent-green); font-family: var(--font-mono); font-size: 0.85rem;">${formatCrore(p.finalBid)}</strong>
+                </div>
+              `
+            )
+            .join("")}
+        </div>
+      </div>
+    `
+    : "";
+
+  content.innerHTML = switcherHtml + categorizedHtml + otherHtml;
 }
 
 // Complete Tab 1: Factual Statistics
@@ -1179,7 +1388,7 @@ function renderStatsTab() {
   if (!container || !state.roomState) return;
 
   const txs = state.roomState.transactions || [];
-  const teams = Object.values(state.roomState.teams || {});
+  const teams = getActiveFranchises(state.roomState);
 
   const sortedTxs = [...txs].sort((a, b) => b.finalBid - a.finalBid);
   const topTx = sortedTxs[0];
@@ -1209,7 +1418,7 @@ function renderStatsTab() {
     <div class="stat-card glass-card">
       <div class="stat-card-title">HIGHEST REMAINING PURSE</div>
       <div class="stat-card-val" style="color: var(--accent-green);">${highestPurseTeam ? formatCrore(highestPurseTeam.purse) : "₹120.00 Cr"}</div>
-      <div class="stat-card-sub">${highestPurseTeam ? highestPurseTeam.name : ""}</div>
+      <div class="stat-card-sub">${highestPurseTeam ? highestPurseTeam.name : "No active teams"}</div>
     </div>
 
     <div class="stat-card glass-card">
@@ -1227,7 +1436,7 @@ function renderStatsTab() {
     <div class="stat-card glass-card">
       <div class="stat-card-title">MOST PLAYERS ACQUIRED</div>
       <div class="stat-card-val">${mostSquadTeam ? mostSquadTeam.squadSize : 0} Players</div>
-      <div class="stat-card-sub">${mostSquadTeam ? `${mostSquadTeam.name} (${mostSquadTeam.overseasCount} overseas)` : ""}</div>
+      <div class="stat-card-sub">${mostSquadTeam ? `${mostSquadTeam.name} (${mostSquadTeam.overseasCount} overseas)` : "No active teams"}</div>
     </div>
   `;
 
@@ -1244,22 +1453,27 @@ function renderStatsTab() {
   }
 }
 
-// Complete Tab 2: All Squads
+// Complete Tab 2: Active Franchise Squads
 function renderAllSquadsTab() {
   const container = document.getElementById("allSquadsContainer");
   if (!container || !state.roomState) return;
 
-  const teams = Object.values(state.roomState.teams || {});
+  const teams = getActiveFranchises(state.roomState);
+  if (teams.length === 0) {
+    container.innerHTML = `<div class="empty-state-text" style="grid-column: 1 / -1;">No franchises participated in this auction.</div>`;
+    return;
+  }
+
   container.innerHTML = teams
     .map((t) => {
-      const spent = 120.0 - t.purse;
+      const spent = (t.initialPurse || 120.0) - t.purse;
       return `
         <div class="squad-breakdown-card glass-card" style="border-top: 3px solid ${t.primaryColor};">
           <div class="squad-card-head">
             <img src="${window.getTeamLogoSrc ? window.getTeamLogoSrc(t.id) : t.logo}" style="width: 38px; height: 38px; object-fit: contain;" onerror="this.src='/assets/logos/${t.id}.svg'">
             <div>
               <h3 style="font-size: 1.1rem; font-weight: 800;">${t.name}</h3>
-              <span style="font-size: 0.72rem; color: var(--text-muted);">Managed by: ${t.controllerName || "Inactive"}</span>
+              <span style="font-size: 0.72rem; color: var(--text-muted);">Managed by: ${t.controllerName || "Exited"}</span>
             </div>
           </div>
           <div style="display: flex; justify-content: space-between; margin-bottom: 12px; font-size: 0.78rem;">
@@ -1275,7 +1489,7 @@ function renderAllSquadsTab() {
                     .map(
                       (p) => `
                 <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(0,0,0,0.25); padding: 6px 10px; border-radius: 6px; font-size: 0.75rem;">
-                  <span>${p.name} ${p.overseas ? '✈️' : ''} <small style="color: var(--text-muted);">(${p.role})</small></span>
+                  <span>${p.name} ${p.overseas ? '✈️' : '🇮🇳'} <small style="color: var(--text-muted);">(${normalizeRole(p.role)})</small></span>
                   <strong style="font-family: var(--font-mono); color: var(--accent-gold);">${formatCrore(p.finalBid)}</strong>
                 </div>
               `

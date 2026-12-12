@@ -41,7 +41,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700;800;900&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/style.css?v=2026.4">
+  <link rel="stylesheet" href="/css/style.css?v=2026.5">
 </head>
 <body class="theme-dark">
 
@@ -66,8 +66,8 @@
     <!-- Center Navigation Tabs (Visible in Arena for All Users) -->
     <div id="arenaNavTabs" class="arena-nav-tabs hidden">
       <button class="arena-nav-btn active" data-target="arenaMainTab">🔨 Live Bidding</button>
-      <button class="arena-nav-btn" data-target="arenaPlayersTab">📋 All Players Pool (<span id="allPlayersTotalCount">60</span>)</button>
-      <button class="arena-nav-btn" data-target="arenaTeamsTab">🏆 Franchises & Purses</button>
+      <button class="arena-nav-btn" data-target="arenaPlayersTab">📋 All Players Pool (<span id="allPlayersTotalCount">250</span>)</button>
+      <button class="arena-nav-btn" data-target="arenaTeamsTab">🏆 Franchises & Squads</button>
     </div>
 
     <div class="header-right">
@@ -209,6 +209,7 @@
         <button id="closePlayerUnsoldBtn" class="btn-warning-outline btn-xs">❌ UNSOLD</button>
         <button id="skipPlayerBtn" class="btn-warning-outline btn-xs">⏭️ SKIP PLAYER</button>
         <button id="manualNextBtn" class="btn-secondary-outline btn-xs" title="Emergency only">⏩ MANUAL NEXT</button>
+        <button id="hostCallPlayerBtn" class="btn-primary btn-xs" style="padding: 4px 10px;" title="Search and bring any player directly to bid">🎯 CALL ANY PLAYER</button>
       </div>
 
       <!-- SUB-TAB 1: ARENA MAIN BIDDING (Default) -->
@@ -258,7 +259,7 @@
             <div class="glass-card queue-peek-card">
               <div class="queue-header">
                 <h4>UPCOMING IN QUEUE</h4>
-                <button class="btn-link" onclick="switchArenaSubTab('arenaPlayersTab')">View All (60) →</button>
+                <button class="btn-link" onclick="switchArenaSubTab('arenaPlayersTab')">View All (<span id="queueViewAllCount">250</span>) →</button>
               </div>
               <div id="queueListPreview" class="queue-preview-list">
                 <!-- Dynamically populated upcoming players -->
@@ -290,7 +291,7 @@
               <div class="player-showcase-row">
                 <!-- Player Portrait with local SVG fallback -->
                 <div class="player-image-wrapper">
-                  <img id="playerPortrait" src="/assets/players/generic.svg" alt="Player profile" class="player-portrait-img" referrerpolicy="no-referrer" loading="eager" onerror="this.src='/assets/players/generic.svg'">
+                  <img id="playerPortrait" src="/assets/players/generic.svg" alt="Player profile" class="player-portrait-img" referrerpolicy="no-referrer" loading="eager" onerror="this.onerror=null; this.src='/assets/players/generic.svg';">
                   <div id="playerCountryFlag" class="country-badge">🇮🇳 INDIA</div>
                 </div>
 
@@ -390,8 +391,8 @@
             <!-- All Franchises Purse Table -->
             <div class="glass-card all-franchises-card">
               <div class="card-head-row">
-                <h4>ALL 10 FRANCHISES</h4>
-                <span class="table-sub">Live Purses</span>
+                <h4>ACTIVE FRANCHISES</h4>
+                <span class="table-sub">Click team for squad</span>
               </div>
               <div id="allFranchisesList" class="all-franchises-list">
                 <!-- Dynamically populated 10 franchise mini bars -->
@@ -419,7 +420,7 @@
         <div class="glass-card full-pool-card">
           <div class="pool-header">
             <div>
-              <h3>📋 OFFICIAL IPL PLAYER AUCTION POOL (<span id="poolTotalCount">60</span>)</h3>
+              <h3>📋 OFFICIAL IPL PLAYER AUCTION POOL (<span id="poolTotalCount">250</span>)</h3>
               <p class="pool-sub">Live real-time auction status for all players. Every participant sees up-to-the-second updates.</p>
             </div>
             <button class="btn-secondary btn-sm" onclick="switchArenaSubTab('arenaMainTab')">← Back to Bidding</button>
@@ -464,8 +465,8 @@
         <div class="glass-card full-pool-card">
           <div class="pool-header">
             <div>
-              <h3>🏆 ALL 10 FRANCHISES LEADERBOARD</h3>
-              <p class="pool-sub">Track remaining purse, squad count, and overseas limits for every franchise.</p>
+              <h3>🏆 ACTIVE FRANCHISES & SQUADS</h3>
+              <p class="pool-sub">Track remaining purse, squad count, overseas limits, and full player squads for participating franchises.</p>
             </div>
             <button class="btn-secondary btn-sm" onclick="switchArenaSubTab('arenaMainTab')">← Back to Bidding</button>
           </div>
@@ -597,10 +598,10 @@
   </div>
 
   <!-- Scripts with cache busters -->
-  <script src="/js/assets-data.js?v=2026.4"></script>
-  <script src="/js/audio.js?v=2026.4"></script>
-  <script src="/js/socket.js?v=2026.4"></script>
-  <script src="/js/xi-builder.js?v=2026.4"></script>
-  <script src="/js/app.js?v=2026.4"></script>
+  <script src="/js/assets-data.js?v=2026.5"></script>
+  <script src="/js/audio.js?v=2026.5"></script>
+  <script src="/js/socket.js?v=2026.5"></script>
+  <script src="/js/xi-builder.js?v=2026.5"></script>
+  <script src="/js/app.js?v=2026.5"></script>
 </body>
 </html>

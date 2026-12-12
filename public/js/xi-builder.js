@@ -12,16 +12,22 @@ class PlayingXIBuilder {
     this.selectedXI = []; // Array of player IDs (max 11)
     this.impactPlayerId = null; // Single player ID
     this.myTeamId = null;
+    this.isDirty = false;
   }
 
   setSquad(teamId, squad) {
+    if (this.myTeamId !== teamId) {
+      this.selectedXI = [];
+      this.impactPlayerId = null;
+      this.isDirty = false;
+    }
     this.myTeamId = teamId;
     this.squad = squad || [];
     this.render();
   }
 
   loadSavedXI(savedData) {
-    if (savedData) {
+    if (savedData && !this.isDirty) {
       this.selectedXI = savedData.playerIds || [];
       this.impactPlayerId = savedData.impactPlayerId || null;
       this.render();
@@ -64,6 +70,7 @@ class PlayingXIBuilder {
       this.selectedXI.push(playerId);
     }
 
+    this.isDirty = true;
     this.render();
   }
 
@@ -78,6 +85,7 @@ class PlayingXIBuilder {
       }
       this.impactPlayerId = playerId;
     }
+    this.isDirty = true;
     this.render();
   }
 
@@ -124,7 +132,7 @@ class PlayingXIBuilder {
             return `
               <div class="xi-picker-item ${statusClass}" data-id="${player.id}">
                 <div style="display: flex; align-items: center; gap: 8px;">
-                  <img src="${player.imageUrl || ''}" style="width: 28px; height: 28px; border-radius: 50%; object-fit: cover; background: #1e293b;">
+                  <img src="${window.getPlayerPhotoSrc ? window.getPlayerPhotoSrc(player) : (player.imageUrl || '/assets/players/generic.svg')}" style="width: 28px; height: 28px; border-radius: 50%; object-fit: cover; background: #1e293b;" referrerpolicy="no-referrer" onerror="if (window.handlePlayerImgError) window.handlePlayerImgError(this, '${player.headshotId || ''}', '${player.id || ''}'); else this.src='/assets/players/generic.svg';">
                   <div>
                     <div style="font-weight: 700; font-size: 0.85rem;">
                       ${player.name} ${player.overseas ? '✈️' : '🇮🇳'}
@@ -212,6 +220,7 @@ class PlayingXIBuilder {
       return;
     }
 
+    this.isDirty = false;
     window.auctionSocket.send("SAVE_PLAYING_XI", {
       teamId: this.myTeamId,
       playerIds: this.selectedXI,

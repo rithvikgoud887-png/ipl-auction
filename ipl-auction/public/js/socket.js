@@ -60,6 +60,9 @@ class AuctionSocketClient {
       try {
         const msg = jsonParse(event.data);
         if (!msg) return;
+        if (msg.type === "ERROR" && msg.data && typeof msg.data.message === "string" && msg.data.message.includes("not found")) {
+          localStorage.removeItem("ipl_auction_room");
+        }
         this.trigger(msg.type, msg.data);
       } catch (err) {
         console.error("Error processing incoming WebSocket message:", err);
